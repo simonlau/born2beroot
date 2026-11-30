@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "skills": {
+    "karpathy-llm-wiki": {
+      "source": "Astro-Han/karpathy-llm-wiki",
+      "commit": "eafcc77001e496cc43499e4923b663aec722c813",
+      "sourceType": "github",
+      "skillPath": "SKILL.md",
+      "computedHash": "cf8f1cf05fc227c082c6d142fcddbf986b34348e3d057b405fbb99cddf6a4faa"
+    }
+  }
+}
