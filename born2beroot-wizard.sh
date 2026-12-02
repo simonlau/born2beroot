@@ -214,16 +214,136 @@ SIGNATURE_FILE="$PROJECT_ROOT/signature.txt"
 cmd()  { printf '  $ %s\n' "$1"; }
 file() { printf '  File to edit: %s\n' "$1"; }
 
+# docs URL... lists extra reading for the stage without opening a tab for each.
+docs() {
+  local u
+  printf '  %sDocs:%s\n' "$DIM" "$RESET"
+  for u in "$@"; do printf '    %s%s%s\n' "$DIM" "$u" "$RESET"; done
+}
+
+# _norm TEXT collapses whitespace, drops quotes, and removes a trailing
+# semicolon so answers compare on meaning rather than typing style.
+_norm() {
+  local s="$1" out="" w
+  local -a words=()
+  s="${s//$'\t'/ }"
+  s="${s//\"/}"
+  s="${s//\'/}"
+  read -ra words <<< "$s"
+  for w in "${words[@]}"; do out+="${out:+ }$w"; done
+  s="${out%;}"
+  s="${s// = /=}"
+  s="${s//= /=}"
+  s="${s// =/=}"
+  s="${s//, /,}"
+  s="${s%"${s##*[![:space:]]}"}"
+  s="${s#"${s%%[![:space:]]*}"}"
+  printf '%s' "$s"
+}
+
+# _expand TEXT replaces the login placeholders used in expected answers.
+_expand() {
+  local s="$1"
+  s="${s//@LOGIN@/${STUDENT_LOGIN:-}}"
+  s="${s//@HOST@/${LOGIN_HOSTNAME:-}}"
+  printf '%s' "$s"
+}
+
+# _matches ANSWER EXPECTED: EXPECTED holds one accepted answer per line.
+# A leading "sudo " in the answer is tolerated when the reference omits it.
+_matches() {
+  local ans alt
+  ans="$(_norm "$1")"
+  while IFS= read -r alt; do
+    alt="$(_norm "$(_expand "$alt")")"
+    [[ -z "$alt" ]] && continue
+    [[ "$ans" == "$alt" || "$ans" == "sudo $alt" ]] && return 0
+  done <<< "$2"
+  return 1
+}
+
+# quiz "Prompt" "Expected" ["Explanation"] asks for one command.
+# Expected lists accepted answers one per line; the first is the reference.
+# Empty input reveals the answer at once; a wrong answer gets one retry.
+quiz() {
+  local prompt="$1" expected="$2" explain="${3:-}" ans first attempt=0
+  first="${expected%%$'\n'*}"
+  printf '\n  %s? %s%s\n' "$YELLOW" "$prompt" "$RESET"
+  while (( attempt < 2 )); do
+    printf '  %s>%s ' "$DIM" "$RESET"
+    if ! read -e -r ans; then printf '\n'; break; fi
+    [[ -z "$(_norm "$ans")" ]] && break
+    if _matches "$ans" "$expected"; then
+      printf '  %s✓ correct%s\n' "$GREEN" "$RESET"
+      break
+    fi
+    attempt=$((attempt + 1))
+    if (( attempt < 2 )); then
+      printf '  %sNot quite. One more try, or press Enter for the answer.%s\n' "$YELLOW" "$RESET"
+    else
+      printf '  %sNot quite. Reference answer:%s\n' "$YELLOW" "$RESET"
+    fi
+  done
+  cmd "$(_expand "$first")"
+  if [[ -n "$explain" ]]; then say "$explain"; fi
+  return 0
+}
+
+# quiz_block "Prompt" "Expected lines" ["Explanation"] asks for several config
+# lines, in any order, one per line, finished by an empty line. Empty input
+# reveals the reference block; a wrong block gets one retry.
+quiz_block() {
+  local prompt="$1" expected="$2" explain="${3:-}" line attempt=0
+  local -a exp=() got=()
+  while IFS= read -r line; do
+    line="$(_norm "$(_expand "$line")")"
+    [[ -n "$line" ]] && exp+=("$line")
+  done <<< "$expected"
+
+  printf '\n  %s? %s%s\n' "$YELLOW" "$prompt" "$RESET"
+  printf '  %sOne setting per line; press Enter on an empty line when done.%s\n' "$DIM" "$RESET"
+  while (( attempt < 2 )); do
+    got=()
+    while IFS= read -r line; do
+      line="$(_norm "$line")"
+      [[ -z "$line" ]] && break
+      got+=("$line")
+    done
+    if (( ${#got[@]} == 0 )); then break; fi
+    if [[ "$(printf '%s\n' "${got[@]}" | sort)" == "$(printf '%s\n' "${exp[@]}" | sort)" ]]; then
+      printf '  %s✓ correct%s\n' "$GREEN" "$RESET"
+      break
+    fi
+    attempt=$((attempt + 1))
+    if (( attempt < 2 )); then
+      printf '  %sNot quite. One more try, or press Enter to see the settings.%s\n' "$YELLOW" "$RESET"
+    else
+      printf '  %sNot quite. Reference settings:%s\n' "$YELLOW" "$RESET"
+    fi
+  done
+
+  printf '  %sReference:%s\n' "$DIM" "$RESET"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && printf '    %s\n' "$(_expand "$line")"
+  done <<< "$expected"
+  if [[ -n "$explain" ]]; then say "$explain"; fi
+  return 0
+}
+
 _clear
 printf '\n%s%s  Born2beRoot · Debian + VirtualBox%s\n' "$BOLD" "$BLUE" "$RESET"
-printf '%s  17 guided stages · Commands are displayed, never run in the VM by this wizard.%s\n\n' "$DIM" "$RESET"
-say "Keep docs/born2beroot.pdf nearby. These instructions explain the commands and files; you perform each change inside the guest."
+printf '%s  17 guided stages · You type each command; nothing is run in the VM by this wizard.%s\n\n' "$DIM" "$RESET"
+say "Keep docs/born2beroot.pdf nearby. Each stage shows the relevant documentation, asks you for the proper command, then shows the reference answer."
+say "A wrong answer gets one retry; press Enter on an empty line to see the answer and move on."
 say "Never paste a password into this wizard. Enter passwords only at Debian's own prompts."
 pause "Ready to start?"
 
 stage "Confirm your login"
 say "The brief requires a VM hostname ending in 42 and a non-root account named for your 42 login."
-ask STUDENT_LOGIN "Enter your 42 login (without the 42 suffix):"
+if ! ask STUDENT_LOGIN "Enter your 42 login (without the 42 suffix):"; then
+  warn "No login entered; stopping. Re-run when ready."
+  return 1
+fi
 if [[ ! "$STUDENT_LOGIN" =~ ^[[:alnum:]_-]+$ ]]; then
   warn "Use only letters, numbers, underscores, and hyphens for this login."
   return 1
@@ -234,8 +354,8 @@ pause "Confirm the login and continue"
 
 stage "Prepare VirtualBox and Debian media"
 say "Use the current VirtualBox package for your host and the latest stable Debian amd64 netinst ISO from Debian's official download page. Do not choose Debian testing or unstable."
-open_url "https://www.virtualbox.org/wiki/Downloads"
 open_url "https://www.debian.org/distrib/"
+docs "https://www.virtualbox.org/wiki/Downloads" "https://www.debian.org/releases/stable/amd64/"
 step "Install VirtualBox on the host. Download the Debian installer image from Debian's official download page."
 step "Keep the VM's virtual disk outside the Git repository; the VM itself must never be submitted."
 step "The project forbids installing a graphical server in the guest. A desktop installed on the Windows host is unrelated and is fine."
@@ -243,6 +363,7 @@ pause "VirtualBox and Debian installer media are ready?"
 
 stage "Create the virtual machine"
 open_url "https://www.virtualbox.org/manual/UserManual.html#tk_create-vm"
+docs "https://www.debian.org/releases/stable/amd64/"
 step "In VirtualBox Manager, choose New, set the guest OS to Debian 64-bit, and create a new virtual disk. Attach the Debian ISO as the optical disk and start the VM."
 step "Recommended VM starting point: 2 GB RAM, 2 virtual CPUs, and a 20 GB dynamically allocated virtual disk. These are VM settings, not requirements from the brief; the dynamic disk grows as Debian uses it instead of reserving all 20 GB immediately."
 step "If your host is resource-constrained, 1 GB RAM, 1 virtual CPU, and a 12 GB disk can handle the mandatory minimal setup, but may be tight—especially for optional bonus services. Keep enough RAM and at least one CPU core available for the host, and ensure the host has free disk space for the VM to grow."
@@ -251,7 +372,8 @@ step "The New wizard's exact labels vary by VirtualBox release; use the linked o
 pause "The VM boots into the Debian installer?"
 
 stage "Install Debian and partition the VM disk"
-open_url "https://www.debian.org/releases/stable/amd64/"
+open_url "https://www.debian.org/releases/stable/amd64/ch06s03.en.html"
+docs "https://www.debian.org/releases/stable/amd64/" "https://www.virtualbox.org/manual/UserManual.html" "https://debian-handbook.info/browse/stable/"
 say "This installation step erases/repartitions the selected virtual disk. The confirmation below is a safety gate: verify the target is the new VM disk, never a host disk."
 if ! confirm "I verified that the installer's target disk is the VM's virtual disk and can be erased"; then
   warn "Stop the installer and inspect the disk selection. Re-run the wizard when ready."
@@ -266,134 +388,130 @@ note "The project PDF's partitioning diagrams are examples, not required sizes. 
 pause "Debian boots successfully from the encrypted VM disk?"
 
 stage "Set hostname, user, and groups"
-say "Run these commands in the Debian guest as root. If you are not root, enter the root shell with this command; it prompts for root's password and starts a root login shell:"
-cmd "su -"
-say "Do not use sudo until sudo has been installed and configured."
-cmd "apt update"
-say "Refreshes Debian's package index; it does not upgrade packages."
-cmd "apt install sudo"
-say "Installs sudo if it was not selected during installation. If apt says it is already current, continue."
-cmd "getent passwd '$STUDENT_LOGIN' || adduser '$STUDENT_LOGIN'"
-say "getent checks whether the account exists; adduser runs only when it does not. adduser interactively creates the account and home directory."
-cmd "getent group user42 || addgroup user42"
-say "Creates the required user42 group only if it is missing."
-cmd "usermod -aG sudo,user42 '$STUDENT_LOGIN'"
-say "-a appends to existing supplementary groups; -G names the groups. Logging out and back in is needed for new group membership to appear in an existing session."
-cmd "hostnamectl set-hostname '$LOGIN_HOSTNAME'"
-say "Sets the persistent system hostname; hostnamectl updates /etc/hostname."
+open_url "https://manpages.debian.org/stable/adduser/adduser.8.en.html"
+docs "https://manpages.debian.org/stable/passwd/usermod.8.en.html" "https://manpages.debian.org/stable/systemd/hostnamectl.1.en.html"
+say "Run these commands in the Debian guest as root. If you are not root, start a root login shell first; it prompts for root's password."
+quiz "Open a root login shell, with root's PATH and profile." "su -
+su --login" "su - switches user and starts a login shell. Do not use sudo until sudo has been installed and configured."
+quiz "Refresh Debian's package index." "apt update" "apt update downloads package metadata; it does not upgrade installed packages."
+quiz "Install sudo if it was not selected during installation." "apt install sudo" "If apt says it is already the newest version, continue."
+quiz "Create your login account only if it does not already exist." "getent passwd @LOGIN@ || adduser @LOGIN@
+id @LOGIN@ || adduser @LOGIN@" "getent queries the account database and returns non-zero when the user is missing, so || runs adduser only in that case. adduser creates the account and home directory interactively."
+quiz "Create the user42 group only if it is missing." "getent group user42 || addgroup user42
+addgroup user42" "Same check-then-create pattern. The brief requires a group named user42."
+quiz "Add your login to the sudo and user42 groups without removing its existing supplementary groups." "usermod -aG sudo,user42 @LOGIN@
+usermod -a -G sudo,user42 @LOGIN@" "-a appends; -G names the supplementary groups. Log out and back in for new group membership to appear in an existing session."
+quiz "Set the persistent hostname to your login followed by 42." "hostnamectl set-hostname @HOST@" "hostnamectl updates the running hostname and /etc/hostname."
 file "/etc/hosts"
+quiz_block "Which /etc/hosts line maps the hostname to the local address?" "127.0.1.1 @HOST@" "The 127.0.1.1 entry gives the machine its own hostname. Edit the existing entry rather than appending a duplicate."
 cmd "nano /etc/hosts"
-say "Update the 127.0.1.1 entry to use $LOGIN_HOSTNAME, keeping the existing file's structure. This keeps local hostname lookup consistent. If nano is absent, install it with: apt install nano"
+say "If nano is absent, install it with apt install nano. Keep the file's existing structure."
 pause "Hostname, login user, sudo, and user42 membership are configured?"
 
 stage "Set password strength rules"
 open_url "https://manpages.debian.org/stable/libpam-pwquality/pam_pwquality.8.en.html"
+docs "https://manpages.debian.org/stable/libpwquality-common/pwquality.conf.5.en.html" "https://manpages.debian.org/stable/libpam-runtime/pam.d.5.en.html"
 say "Run as root in the Debian guest. PAM (Pluggable Authentication Modules) applies password checks when a password is changed."
-cmd "apt install libpam-pwquality"
-say "Installs the PAM password-quality module and its pwquality configuration."
+quiz "Install the PAM password-quality module and its configuration file." "apt install libpam-pwquality" "The package provides pam_pwquality.so and /etc/security/pwquality.conf."
 file "/etc/security/pwquality.conf"
+quiz_block "Write the pwquality settings: minimum length 10, at least one uppercase, lowercase, and digit, no run longer than 3 identical characters, reject the username, and difok 7." "minlen = 10
+ucredit = -1
+lcredit = -1
+dcredit = -1
+maxrepeat = 3
+usercheck = 1
+difok = 7" "minlen sets the minimum length. A negative credit requires at least that many characters of the class, so -1 means at least one uppercase, lowercase, and digit. maxrepeat rejects longer runs of one character. usercheck rejects passwords containing the username."
 cmd "nano /etc/security/pwquality.conf"
-say "Add or uncomment these settings; remove duplicate active settings so there is one clear value for each key:"
-printf '    minlen = 10\n    ucredit = -1\n    lcredit = -1\n    dcredit = -1\n    maxrepeat = 3\n    usercheck = 1\n    difok = 7\n'
-say "minlen sets the minimum length; each negative credit requires at least that many characters of the class (one uppercase, lowercase, and digit). maxrepeat rejects a run of more than 3 identical characters. usercheck rejects passwords containing the username."
-say "difok=7 is PAM's threshold for changes between old and new passwords (insertions, removals, or replacements). The brief phrases this as at least 7 characters not present in the old password; understand this implementation detail for your defense."
+say "Remove duplicate active settings so there is one clear value for each key. difok=7 is PAM's threshold for changes between old and new passwords (insertions, removals, or replacements). The brief phrases this as at least 7 characters not present in the old password; understand this implementation detail for your defense."
+quiz "Apply the packaged Pwquality profile to Debian's shared PAM stack." "pam-auth-update" "Enable the Pwquality password-strength profile in the menu. Inspect /etc/pam.d/common-password afterward and confirm pam_pwquality.so occurs before pam_unix.so."
 file "/etc/pam.d/common-password"
-cmd "pam-auth-update"
-say "In the menu, enable the packaged Pwquality password-strength profile. This manages Debian's shared PAM stack. Inspect /etc/pam.d/common-password afterward and confirm pam_pwquality.so occurs before pam_unix.so."
-say "For root to be held to the quality checks too, the pam_pwquality.so line needs the enforce_for_root option. Add it to that existing line (do not create a duplicate); root is not prompted for the old password, so the old/new difok comparison is not performed for root."
+quiz "Which option must be added to the existing pam_pwquality.so line so root is checked too?" "enforce_for_root" "Add enforce_for_root to the existing line; do not create a duplicate. Root is not prompted for the old password, so the old/new difok comparison is not performed for root."
 pause "The PAM module is active and the strength settings are saved?"
 
 stage "Set password aging for existing accounts"
 open_url "https://manpages.debian.org/stable/passwd/chage.1.en.html"
-open_url "https://manpages.debian.org/stable/login.defs.5.en.html"
+docs "https://manpages.debian.org/stable/login.defs.5.en.html" "https://manpages.debian.org/stable/passwd/passwd.1.en.html"
 say "Run as root. /etc/login.defs supplies defaults for accounts created later; it does not update accounts that already exist. chage applies the policy to existing accounts."
 file "/etc/login.defs"
+quiz_block "Set the default aging values: 30-day maximum, 2-day minimum, 7-day warning." "PASS_MAX_DAYS 30
+PASS_MIN_DAYS 2
+PASS_WARN_AGE 7" "These mean a 30-day maximum password age, a 2-day minimum between changes, and a warning 7 days before expiry. They are defaults for future account creation; edit the existing lines rather than appending duplicates."
 cmd "nano /etc/login.defs"
-say "Set one uncommented value for each key (edit existing lines rather than appending duplicates):"
-printf '    PASS_MAX_DAYS 30\n    PASS_MIN_DAYS 2\n    PASS_WARN_AGE 7\n'
-say "These mean a 30-day maximum password age, a 2-day minimum between changes, and a warning 7 days before expiry. The file's settings are defaults for future account creation."
-cmd "chage -M 30 -m 2 -W 7 '$STUDENT_LOGIN'"
-cmd "chage -M 30 -m 2 -W 7 root"
-say "For chage, -M is maximum days, -m minimum days, and -W warning days. Run once for each interactive account, including root and any other account you created."
-cmd "chage -l '$STUDENT_LOGIN' && chage -l root"
-say "Lists the resulting age limits so you can verify them. Then change all account passwords interactively with passwd; never put password text in a command or this wizard."
+quiz "Apply a 30-day maximum, 2-day minimum, and 7-day warning to your login." "chage -M 30 -m 2 -W 7 @LOGIN@
+chage --maxdays 30 --mindays 2 --warndays 7 @LOGIN@" "-M is maximum days, -m minimum days, and -W warning days."
+quiz "Apply the same aging policy to root." "chage -M 30 -m 2 -W 7 root
+chage --maxdays 30 --mindays 2 --warndays 7 root" "Root is an interactive account too, so the policy applies to it."
+quiz "Verify the aging policy for your login and for root." "chage -l @LOGIN@ && chage -l root" "chage -l lists the current limits. Then change all account passwords interactively with passwd; never put password text in a command or this wizard."
 pause "Password complexity and aging are configured and verified?"
 
 stage "Configure sudo logging and restrictions"
 open_url "https://manpages.debian.org/stable/sudo/sudoers.5.en.html"
+docs "https://manpages.debian.org/stable/sudo/visudo.8.en.html"
 say "Run as root in the guest. Use visudo rather than editing sudoers with a plain editor: it checks syntax before saving."
-cmd "install -d -o root -g root -m 0700 /var/log/sudo"
-say "Creates the required log directory, owned by root, with permissions limited to root."
-cmd "visudo -f /etc/sudoers.d/born2beroot"
-say "Opens a separate sudo policy file safely. Add these Defaults entries in that file:"
-printf '    Defaults passwd_tries=3\n    Defaults badpass_message="Incorrect password; try again."\n    Defaults log_input,log_output\n    Defaults iolog_dir="/var/log/sudo"\n    Defaults logfile="/var/log/sudo/sudo.log"\n    Defaults use_pty\n    Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"\n'
-say "passwd_tries limits password attempts. badpass_message sets the failure text. log_input/log_output capture terminal I/O; iolog_dir puts those session logs under /var/log/sudo. logfile is the sudo event log. use_pty enables a pseudo-terminal. secure_path replaces the PATH sudo uses."
+quiz "Create /var/log/sudo, owned by root, with permissions limited to root." "install -d -o root -g root -m 0700 /var/log/sudo" "install -d creates directories; -o and -g set owner and group; -m sets the mode. Only root should read the captured terminal I/O."
+file "/etc/sudoers.d/born2beroot"
+quiz_block "Write the sudo policy: 3 password tries, a custom failure message, input and output logging, iolog_dir /var/log/sudo, logfile /var/log/sudo/sudo.log, use_pty, and the required secure_path." 'Defaults passwd_tries=3
+Defaults badpass_message="Incorrect password; try again."
+Defaults log_input,log_output
+Defaults iolog_dir="/var/log/sudo"
+Defaults logfile="/var/log/sudo/sudo.log"
+Defaults use_pty
+Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"' "passwd_tries limits password attempts. badpass_message sets the failure text. log_input/log_output capture terminal I/O; iolog_dir stores those sessions. logfile is the sudo event log. use_pty forces a pseudo-terminal. secure_path replaces the PATH sudo uses."
 warn "Input logging can record sensitive text typed during sudo commands. Protect /var/log/sudo and understand this tradeoff; the brief explicitly requires input and output logging."
-cmd "visudo -c"
-say "Checks the main sudoers policy and included files. Fix every reported syntax error before closing the root session."
+quiz "Open the separate sudo policy file safely." "visudo -f /etc/sudoers.d/born2beroot" "visudo locks the file and validates syntax before saving, so a broken policy cannot lock you out of sudo."
+quiz "Validate the main sudoers policy and its included files." "visudo -c" "Fix every reported syntax error before closing the root session."
 pause "Sudo policy validates and its logs use /var/log/sudo?"
 
 stage "Verify AppArmor is active"
 open_url "https://manpages.debian.org/stable/apparmor/apparmor.7.en.html"
+docs "https://manpages.debian.org/stable/apparmor/aa-status.8.en.html" "https://manpages.debian.org/stable/systemd/systemctl.1.en.html"
 say "Run as root. AppArmor confines programs according to loaded profiles; the Born2beRoot brief requires it to run at startup on Debian."
-cmd "apt install apparmor apparmor-utils"
-say "Installs the AppArmor service and status tools if they are missing."
-cmd "systemctl enable --now apparmor"
-say "enable configures startup; --now starts the service immediately."
-cmd "aa-status"
-cmd "systemctl is-enabled apparmor && systemctl is-active apparmor"
-say "Check that profiles are loaded and the service is enabled and active. Do not switch AppArmor off to silence a profile issue; investigate the denial instead."
+quiz "Install the AppArmor service and its status tools if they are missing." "apt install apparmor apparmor-utils" "apparmor provides the service; apparmor-utils provides aa-status and profile tools."
+quiz "Enable AppArmor at boot and start it now." "systemctl enable --now apparmor" "enable configures startup; --now starts the service immediately."
+quiz "Show AppArmor's loaded profiles and enforcement mode." "aa-status" "aa-status reports loaded profiles and whether they are enforcing or complaining."
+quiz "Check that AppArmor is enabled at boot and active now." "systemctl is-enabled apparmor && systemctl is-active apparmor
+systemctl is-enabled apparmor; systemctl is-active apparmor" "Both checks must succeed: enabled survives reboot; active means it is running now. Do not switch AppArmor off to silence a profile issue; investigate the denial instead."
 pause "AppArmor is active now and enabled at boot?"
 
 stage "Configure SSH on port 4242"
 open_url "https://manpages.debian.org/stable/openssh-server/sshd_config.5.en.html"
+docs "https://manpages.debian.org/stable/openssh-server/sshd.8.en.html" "https://manpages.debian.org/stable/openssh-client/ssh.1.en.html"
 say "Run as root in the VM's local console. Keep that console open while changing SSH; it is your recovery path if remote access fails."
-cmd "apt install openssh-server nano"
-say "Installs the SSH server and a text editor if needed. Debian's service unit is named ssh."
-cmd "grep -RniE '^[[:space:]]*(Port|PermitRootLogin)[[:space:]]' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/"
-say "Shows active Port and PermitRootLogin settings. -R searches the directory recursively, -n prints line numbers, -i ignores case, and -E enables extended regular expressions. Debian includes sshd_config.d files before the main file, and OpenSSH uses the first value it reads; check for conflicts."
+quiz "Install the SSH server and a text editor if needed." "apt install openssh-server nano" "Debian's service unit is named ssh, not sshd."
+quiz "Show every active Port and PermitRootLogin setting, including drop-ins." "grep -RniE '^[[:space:]]*(Port|PermitRootLogin)[[:space:]]' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/
+grep -rniE '^[[:space:]]*(Port|PermitRootLogin)[[:space:]]' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/" "-R searches recursively, -n prints line numbers, -i ignores case, and -E enables extended regular expressions. Debian includes sshd_config.d files before the main file, and OpenSSH uses the first value it reads, so conflicts matter."
 file "/etc/ssh/sshd_config.d/00-born2beroot.conf (or the earlier active file reported above)"
-cmd "nano /etc/ssh/sshd_config.d/00-born2beroot.conf"
-say "Set the effective values to these two lines. If an earlier drop-in already sets either value, edit that earlier file instead so it does not win first:"
-printf '    Port 4242\n    PermitRootLogin no\n'
-say "Port selects the listening TCP port. PermitRootLogin no rejects all root SSH logins, including public-key logins."
-cmd "sshd -t"
-say "Checks the SSH configuration syntax without restarting the service. Do not restart if this reports an error."
-cmd "sshd -T | grep -E '^(port|permitrootlogin) '"
-say "Prints the effective settings after includes; verify port 4242 and permitrootlogin no."
-cmd "systemctl enable --now ssh"
-say "Enables SSH at boot and starts it now."
-cmd "ss -tlnp 'sport = :4242'"
-say "Checks for a listening TCP socket on exactly port 4242. In ss, -t selects TCP, -l listening sockets, -n numeric addresses, -p the owning process; sport filters the local socket's port. Keep the local VM console open until remote login succeeds."
+quiz_block "Set the effective SSH policy: port 4242 and no root login." "Port 4242
+PermitRootLogin no" "Port selects the listening TCP port. PermitRootLogin no rejects all root SSH logins, including public-key logins. If an earlier drop-in already sets either value, edit that earlier file instead so it does not win first."
+quiz "Check the SSH configuration syntax without restarting the service." "sshd -t" "sshd -t parses the configuration and exits non-zero on error. Do not restart if it reports a problem."
+quiz "Print the effective SSH settings after includes." "sshd -T | grep -E '^(port|permitrootlogin) '" "sshd -T prints the final effective configuration. Verify port 4242 and permitrootlogin no."
+quiz "Enable SSH at boot and start it now." "systemctl enable --now ssh
+systemctl enable ssh && systemctl start ssh" "enable configures startup; --now also starts it immediately."
+quiz "Check that SSH is listening on exactly port 4242." "ss -tlnp 'sport = :4242'
+ss -tlnp | grep ':4242'" "In ss, -t selects TCP, -l listening sockets, -n numeric addresses, and -p the owning process. sport filters the local socket's port. Keep the local VM console open until remote login succeeds."
 note "With VirtualBox's default NAT, the guest can reach the internet but the host usually cannot connect directly to the guest's private IP. For direct host/peer access, use Bridged Adapter if your network allows it; otherwise forward host TCP 4242 to guest TCP 4242 (or use another available host port). UFW still needs only the guest's required inbound port."
 step "From the host, test non-root access with: ssh -p 4242 $STUDENT_LOGIN@<VM-IP> (use the guest IP from ip -4 addr show with bridged networking; with NAT forwarding on the same host, use ssh -p <HOST-PORT> $STUDENT_LOGIN@127.0.0.1). A root SSH attempt must be rejected."
 pause "SSH listens on 4242, non-root access works, and root login is rejected?"
 
 stage "Configure UFW without locking yourself out"
 open_url "https://manpages.debian.org/stable/ufw/ufw.8.en.html"
+docs "https://manpages.debian.org/stable/iproute2/ss.8.en.html" "https://manpages.debian.org/stable/systemd/systemctl.1.en.html"
 say "Run as root in the VM console. Add the SSH allow rule before enabling UFW so port 4242 stays reachable."
-cmd "apt install ufw"
-say "Installs the Uncomplicated Firewall command."
-cmd "ufw allow 4242/tcp"
-say "Allows incoming TCP connections to SSH's required port."
-cmd "ufw default deny incoming"
-say "Sets the default policy for unsolicited inbound traffic to deny."
-cmd "ufw default allow outgoing"
-say "Allows the VM to make outbound connections, for example to fetch package updates."
-cmd "ufw status numbered"
-say "The numbered output lets you identify rules to delete. Remove any extra incoming allow rules; for example, if an old SSH rule exists, use ufw delete allow 22/tcp. Check again afterward because numbered entries shift when one is removed."
-cmd "ufw enable"
-say "Loads the rules now and enables UFW on boot. Confirm the prompt from the VM console."
-cmd "ufw status verbose"
-say "Verify Status: active, default incoming deny, and no inbound allow rule except 4242/tcp. The default outgoing policy is separate from inbound exposure."
+quiz "Install the Uncomplicated Firewall command." "apt install ufw" "UFW is a front end for netfilter; it manages firewall rules without hand-writing iptables commands."
+quiz "Allow incoming TCP on SSH's required port before enabling the firewall." "ufw allow 4242/tcp" "Add this rule first so enabling UFW cannot cut off your SSH session."
+quiz "Set the default inbound policy to deny." "ufw default deny incoming" "Unsolicited inbound traffic is rejected unless a rule allows it."
+quiz "Set the default outbound policy to allow." "ufw default allow outgoing" "The VM still needs outbound access, for example to fetch package updates."
+quiz "Show the rules with numbers so you can delete extras." "ufw status numbered" "Numbered entries shift after a deletion, so re-check after removing a rule. Remove any inbound allow rule other than 4242/tcp; for example, ufw delete allow 22/tcp."
+quiz "Load the rules now and enable UFW at boot." "ufw enable" "Confirm the prompt from the VM console."
+quiz "Verify the active policy and rules." "ufw status verbose" "Check Status: active, default incoming deny, and no inbound allow rule except 4242/tcp. The default outgoing policy is separate from inbound exposure."
 pause "UFW is active at boot and only the required inbound port is allowed?"
 
 stage "Create monitoring.sh"
+open_url "https://manpages.debian.org/stable/bsdutils/wall.1.en.html"
+docs "https://manpages.debian.org/stable/sysstat/mpstat.1.en.html" "https://manpages.debian.org/stable/procps/free.1.en.html" "https://manpages.debian.org/stable/coreutils/df.1.en.html" "https://manpages.debian.org/stable/iproute2/ss.8.en.html" "https://manpages.debian.org/stable/util-linux/lscpu.1.en.html" "https://manpages.debian.org/stable/iproute2/ip-address.8.en.html"
 say "Run as root in the guest. The complete script is your work: the brief expects you to explain it. Use these commands as building blocks, not as a copied black box."
-cmd "apt install nano"
-say "Installs the nano editor if it is not already present. The script can be edited with another editor if preferred."
+quiz "Install the nano editor if it is not already present." "apt install nano" "The script can be edited with another editor if preferred."
 file "/usr/local/bin/monitoring.sh"
-cmd "nano /usr/local/bin/monitoring.sh"
 say "Create the Bash script with a #!/bin/bash shebang. It must gather the values below and use wall to broadcast them to logged-in terminals."
 step "Architecture/kernel: uname -a. For CPU counts, use the Socket(s) value from lscpu as the physical processor count and nproc as the number of virtual CPUs visible to Debian."
 step "Memory and storage: free -m gives total and available RAM; calculate RAM used percent as (total - available) / total × 100. Use df -h / for the root filesystem's used/total space and percentage; label clearly if you report only /."
@@ -401,26 +519,23 @@ step "CPU and boot: install sysstat with apt install sysstat, then sample with m
 step "LVM and connections: pvs, vgs, lvs show LVM state; ss -tun state established lists established TCP sockets. A count can use ss -tun state established | tail -n +2 | wc -l; tail -n +2 skips the header and wc -l counts the remaining rows."
 step "Users and network: who | wc -l counts login sessions. ip -br -4 addr shows IPv4 addresses and ip -br link shows MAC addresses; use the VM's active non-loopback interface, not lo."
 step "Sudo count: grep -c 'COMMAND=' /var/log/sudo/sudo.log counts matching event-log lines; -c prints the count. Handle a missing/empty log without errors, for example: test -f /var/log/sudo/sudo.log && grep -c 'COMMAND=' /var/log/sudo/sudo.log || echo 0."
-cmd "chmod 0755 /usr/local/bin/monitoring.sh"
-say "Sets owner read/write/execute and group/other read/execute permissions so root's scheduled job can run it."
-cmd "bash -n /usr/local/bin/monitoring.sh"
-say "Checks Bash syntax only; it does not execute or broadcast the report."
+cmd "nano /usr/local/bin/monitoring.sh"
+quiz "Make the script executable by root and readable/executable by everyone else." "chmod 0755 /usr/local/bin/monitoring.sh" "0755 gives owner read/write/execute and group/other read/execute, so root's scheduled job can run it."
+quiz "Check the script's Bash syntax without running it." "bash -n /usr/local/bin/monitoring.sh" "bash -n parses the file without executing it, so it does not broadcast the report."
 pause "The script is saved, executable, and passes the syntax check?"
 
 stage "Schedule monitoring.sh with cron"
 open_url "https://manpages.debian.org/stable/cron/crontab.5.en.html"
+docs "https://manpages.debian.org/stable/systemd/systemctl.1.en.html"
 say "Run as root in the guest. A system cron file is used because its format includes the account that runs each command."
-cmd "apt install cron"
-say "Installs Debian's cron scheduler if missing."
+quiz "Install Debian's cron scheduler if it is missing." "apt install cron" "The cron daemon runs scheduled commands. Debian's service is named cron."
 file "/etc/cron.d/monitoring"
+quiz_block "Write the two schedule lines: run once at boot, then every 10 minutes, both as root." "@reboot root /usr/local/bin/monitoring.sh
+*/10 * * * * root /usr/local/bin/monitoring.sh" "@reboot runs once when cron starts during boot. */10 means every tenth minute. The username column is required in /etc/cron.d files; use the script's absolute path because cron's environment is minimal."
 cmd "nano /etc/cron.d/monitoring"
-say "Add these two schedule lines, each terminated by a newline:"
-printf '    @reboot root /usr/local/bin/monitoring.sh\n    */10 * * * * root /usr/local/bin/monitoring.sh\n'
-say "@reboot runs once when cron starts during boot. */10 means every tenth minute. root is the run-as account; use the script's absolute path because cron has a limited environment."
-cmd "systemctl enable --now cron"
-say "Enables cron at boot and starts it immediately."
-cmd "systemctl status cron --no-pager"
-say "Checks that cron is active. Test the script from a console and confirm wall output is readable and no errors appear."
+say "Each line must end with a newline. root is the run-as account."
+quiz "Enable cron at boot and start it now." "systemctl enable --now cron" "enable configures startup; --now starts it immediately."
+quiz "Check that cron is active." "systemctl status cron --no-pager" "--no-pager keeps the output in the terminal instead of opening a pager. Test the script from a console and confirm wall output is readable and no errors appear."
 pause "The cron schedule is installed and the broadcast requirement is checked?"
 
 stage "Write the required README"
@@ -432,6 +547,8 @@ say "Use English by default (the brief also allows your campus's main language).
 pause "README meets the project brief?"
 
 stage "Run the evaluation checks"
+open_url "https://manpages.debian.org/stable/util-linux/lsblk.8.en.html"
+docs "https://manpages.debian.org/stable/lvm2/pvs.8.en.html" "https://manpages.debian.org/stable/apparmor/aa-status.8.en.html"
 say "Run these inside the Debian VM as root (or prefix read-only checks with sudo from the configured user). They verify state; they do not repair a misconfiguration."
 cmd "hostnamectl --static && id '$STUDENT_LOGIN' && getent group user42"
 say "--static prints the persistent hostname; id shows the user's UID and groups; getent queries the system group database for user42."
@@ -441,22 +558,28 @@ cmd "chage -l '$STUDENT_LOGIN' && chage -l root"
 say "Displays password aging for the login and root accounts."
 cmd "visudo -c && aa-status"
 say "Checks sudoers syntax and reports AppArmor's loaded profiles/mode."
-cmd "sshd -T | grep -E '^(port|permitrootlogin) ' && ss -tlnp | grep ':4242'"
+cmd "sshd -T | grep -E '^(port|permitrootlogin) ' && ss -tlnp 'sport = :4242'"
 say "Checks effective SSH policy and its listening port."
 cmd "ufw status verbose && systemctl is-active ssh cron apparmor ufw"
 say "Checks firewall rules and that required services are active."
-cmd "grep -c 'COMMAND=' /var/log/sudo/sudo.log"
-say "Counts sudo event-log command records; zero is possible before you run sudo commands. Also rehearse creating a user/group, changing the hostname, and explaining or interrupting monitoring.sh."
+cmd "grep -c 'COMMAND=' /var/log/sudo/sudo.log || true"
+say "Counts sudo event-log command records; zero is possible before you run sudo commands, and grep -c returns non-zero when the count is zero. Also rehearse creating a user/group, changing the hostname, and explaining or interrupting monitoring.sh."
 pause "All mandatory checks pass and you can explain each result?"
 
 stage "Save the VM disk signature"
 say "This writes the public SHA-1 checksum required for submission. Shut the VM down and use the exact final .vdi file; the subject warns that starting the VM again changes its signature."
 step "On Windows, locate the .vdi file in the VM's configured storage location (the default is %HOMEDRIVE%%HOMEPATH%\\VirtualBox VMs\\; the VM may use another folder)."
 step "In PowerShell, run: certUtil -hashfile \"<full-path-to-disk.vdi>\" sha1. certUtil reads the file and prints a SHA-1 digest; copy only its 40 hexadecimal characters."
-ask DISK_SHA1 "Paste the 40-character SHA-1 value:"
+if ! ask DISK_SHA1 "Paste the 40-character SHA-1 value:"; then
+  warn "No SHA-1 entered; stopping before writing signature.txt."
+  return 1
+fi
 while [[ ! "$DISK_SHA1" =~ ^[[:xdigit:]]{40}$ ]]; do
   warn "That does not look like a 40-character hexadecimal SHA-1 value. Copy only the hash, not the filename or status text."
-  ask DISK_SHA1 "Paste the 40-character SHA-1 value:"
+  if ! ask DISK_SHA1 "Paste the 40-character SHA-1 value:"; then
+    warn "No SHA-1 entered; stopping before writing signature.txt."
+    return 1
+  fi
 done
 if [[ -e "$SIGNATURE_FILE" ]] && ! confirm "Replace the existing $SIGNATURE_FILE?"; then
   warn "Kept the existing signature.txt unchanged."
